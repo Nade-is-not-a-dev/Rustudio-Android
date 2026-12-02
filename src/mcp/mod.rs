@@ -171,6 +171,8 @@ pub struct Mcp {
     pub error: Option<String>,
     /// The interface the server listens on (RUSTUDIO_MCP_BIND, else 127.0.0.1).
     pub bind: String,
+    /// The bind the running server was started with (to detect a change).
+    server_bind: String,
     pub activity: VecDeque<Activity>,
     pub(crate) pending: Vec<Pending>,
     /// Calls waiting for the person: (job, activity id, asked at).
@@ -202,6 +204,7 @@ impl Default for Mcp {
             shared: Arc::new(Mutex::new(Shared::default())),
             error: None,
             bind: "127.0.0.1".into(),
+            server_bind: "127.0.0.1".into(),
             activity: VecDeque::new(),
             pending: Vec::new(),
             confirm: VecDeque::new(),
@@ -306,21 +309,31 @@ impl Mcp {
     fn sync_server(&mut self, ctx: &egui::Context) {
         let want = self.wanted();
         let port = self.env_port.unwrap_or(self.settings.port);
+        // The env override (latched at init) wins; otherwise the bind follows
+        // the saved setting live, so the panel's field takes effect.
+        let env_forced = std::env::var_os("RUSTUDIO_MCP_BIND").is_some_and(|v| !v.is_empty());
+        if !env_forced {
+            self.bind = normalize_bind(&self.settings.bind);
+        }
+        let bind = self.bind.clone();
         {
             let mut s = self.shared.lock().unwrap();
             s.token = self.settings.token.clone();
             s.require_token = self.settings.require_token;
-            s.bind = self.bind.clone();
+            s.bind = bind.clone();
             s.ctx = Some(ctx.clone());
         }
         // A port or bind change restarts it.
-        if self.server.as_ref().is_some_and(|s| !(port..port.saturating_add(settings::PORT_TRIES)).contains(&s.port)) {
+        let port_changed = self.server.as_ref().is_some_and(|s| !(port..port.saturating_add(settings::PORT_TRIES)).contains(&s.port));
+        let bind_changed = self.server.is_some() && self.server_bind != bind;
+        if port_changed || bind_changed {
             self.stop_server();
         }
         if want && self.server.is_none() && self.error.is_none() {
             match Server::start(port, settings::PORT_TRIES, self.shared.clone()) {
                 Ok(s) => {
                     self.error = None;
+                    self.server_bind = bind.clone();
                     self.server = Some(s);
                 }
                 Err(e) => self.error = Some(e),
