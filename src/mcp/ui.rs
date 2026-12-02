@@ -208,7 +208,6 @@ impl Editor {
                     ui.label(RichText::new(format!("{b} (this run: RUSTUDIO_MCP_BIND)")).color(crate::studio_ui::theme::current().text_dim));
                 } else {
                     let mut bind = self.mcp.settings.bind.clone();
-                    let hint = "Empty = localhost only (127.0.0.1). Use 0.0.0.0 for every interface, or a specific LAN / Tailscale IP (e.g. 100.x.x.x) to reach this window from another device. The token stays required unless you turn it off below.";
                     let resp = ui.add(egui::TextEdit::singleline(&mut bind).hint_text("127.0.0.1").desired_width(180.0));
                     if resp.changed() {
                         self.mcp.settings.bind = bind.trim().to_string();
@@ -232,7 +231,6 @@ impl Editor {
                             self.mcp.retry();
                         }
                     }
-                    ui.label(RichText::new(hint).small().color(crate::studio_ui::theme::current().text_dim));
                 }
             });
             ui.end_row();
@@ -278,6 +276,13 @@ impl Editor {
             });
             ui.end_row();
         });
+        if !env_forced {
+            ui.add(egui::Label::new(
+                RichText::new("Empty = localhost only (127.0.0.1). Use 0.0.0.0 for every interface, or a specific LAN / Tailscale IP (e.g. 100.x.x.x) to reach this window from another device. The token stays required unless you turn it off below.")
+                    .small()
+                    .color(crate::studio_ui::theme::current().text_dim),
+            ));
+        }
         if !self.mcp.settings.require_token {
             ui.colored_label(crate::studio_ui::theme::current().warning, "Without a token any program on this computer can drive rustudio.");
         }
