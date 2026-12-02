@@ -133,6 +133,10 @@ impl Groups {
 pub struct McpSettings {
     pub enabled: bool,
     pub port: u16,
+    /// The interface the server listens on. Empty / "127.0.0.1" keeps it
+    /// localhost-only; "0.0.0.0" or a LAN / Tailscale IP lets another
+    /// device reach this window (`RUSTUDIO_MCP_BIND` overrides it for a run).
+    pub bind: String,
     /// Calls must carry `Authorization: Bearer <token>`.
     pub require_token: bool,
     pub token: String,
@@ -145,6 +149,7 @@ impl Default for McpSettings {
         McpSettings {
             enabled: false,
             port: DEFAULT_PORT,
+            bind: String::new(),
             require_token: true,
             token: String::new(),
             groups: Groups::default(),

@@ -29,6 +29,17 @@ fn exe() -> String {
     std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "rustudio".into())
 }
 
+/// This machine's Tailscale IPv4 (100.64.0.0/10), read from `tailscale ip -4`
+/// when the CLI is on PATH. None when Tailscale isn't installed/running.
+fn tailscale_ip() -> Option<String> {
+    let out = std::process::Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (ip.starts_with("100.") && ip.contains('.')).then_some(ip)
+}
+
 fn shell_quote(s: &str) -> String {
     if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:".contains(c)) {
         s.to_string()
@@ -74,11 +85,12 @@ impl Editor {
             return (crate::studio_ui::theme::current().warning, format!("{} call(s) waiting for your OK", self.mcp.confirm.len()));
         }
         let clients = self.mcp.clients();
+        let where_ = self.mcp.bind.clone();
         if clients.is_empty() {
-            (GREEN, format!("Listening on 127.0.0.1:{port} · no clients yet"))
+            (GREEN, format!("Listening on {where_}:{port} · no clients yet"))
         } else {
             let names: Vec<String> = clients.iter().map(|c| c.name.clone()).collect();
-            (crate::studio_ui::theme::current().selection, format!("Listening on 127.0.0.1:{port} · {} client(s): {}", clients.len(), names.join(", ")))
+            (crate::studio_ui::theme::current().selection, format!("Listening on {where_}:{port} · {} client(s): {}", clients.len(), names.join(", ")))
         }
     }
 
@@ -178,9 +190,51 @@ impl Editor {
 
         ui.add_space(8.0);
         ui.label(RichText::new("Transport").strong());
+        let env_forced = std::env::var_os("RUSTUDIO_MCP_BIND").is_some_and(|v| !v.is_empty());
         egui::Grid::new("mcp_transport").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             ui.label("Kind");
-            ui.label("Streamable HTTP, localhost only (127.0.0.1)");
+            let bind = self.mcp.bind.clone();
+            let kind = if bind == "127.0.0.1" {
+                "Streamable HTTP, localhost only (127.0.0.1)".to_string()
+            } else {
+                format!("Streamable HTTP, listening on {bind}")
+            };
+            ui.label(kind);
+            ui.end_row();
+            ui.label("Listen on");
+            ui.horizontal(|ui| {
+                if env_forced {
+                    let b = self.mcp.bind.clone();
+                    ui.label(RichText::new(format!("{b} (this run: RUSTUDIO_MCP_BIND)")).color(crate::studio_ui::theme::current().text_dim));
+                } else {
+                    let mut bind = self.mcp.settings.bind.clone();
+                    let hint = "Empty = localhost only (127.0.0.1). Use 0.0.0.0 for every interface, or a specific LAN / Tailscale IP (e.g. 100.x.x.x) to reach this window from another device. The token stays required unless you turn it off below.";
+                    let resp = ui.add(egui::TextEdit::singleline(&mut bind).hint_text("127.0.0.1").desired_width(180.0));
+                    if resp.changed() {
+                        self.mcp.settings.bind = bind.trim().to_string();
+                        changed = true;
+                        self.mcp.retry();
+                    }
+                    if ui.small_button("Localhost").clicked() {
+                        self.mcp.settings.bind.clear();
+                        changed = true;
+                        self.mcp.retry();
+                    }
+                    if ui.small_button("All (0.0.0.0)").on_hover_text("Listen on every interface (LAN, Tailscale, Wi-Fi)").clicked() {
+                        self.mcp.settings.bind = "0.0.0.0".into();
+                        changed = true;
+                        self.mcp.retry();
+                    }
+                    if let Some(ip) = tailscale_ip() {
+                        if ui.small_button(format!("Tailscale {ip}")).on_hover_text("Bind to this machine's Tailscale IP").clicked() {
+                            self.mcp.settings.bind = ip;
+                            changed = true;
+                            self.mcp.retry();
+                        }
+                    }
+                    ui.label(RichText::new(hint).small().color(crate::studio_ui::theme::current().text_dim));
+                }
+            });
             ui.end_row();
             ui.label("Port");
             ui.horizontal(|ui| {
@@ -260,7 +314,7 @@ impl Editor {
 
     fn mcp_connect_ui(&mut self, ui: &mut egui::Ui) {
         let port = self.mcp.port().unwrap_or(self.mcp.settings.port);
-        let url = format!("http://127.0.0.1:{port}/mcp");
+        let url = format!("http://{}:{port}/mcp", self.mcp.bind);
         let token = self.mcp.settings.require_token.then_some(self.mcp.settings.token.as_str());
         let sn = snippets(&url, token);
         let copy_row = |ui: &mut egui::Ui, title: &str, hint: &str, text: &str| {

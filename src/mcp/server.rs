@@ -1,4 +1,7 @@
-//! The MCP transport: Streamable HTTP (MCP 2025-06-18) on 127.0.0.1 only.
+//! The MCP transport: Streamable HTTP (MCP 2025-06-18), localhost by
+//! default. `RUSTUDIO_MCP_BIND` moves the listen address off 127.0.0.1 (a
+//! LAN / Tailscale IP or 0.0.0.0) for a window on another device; the
+//! token stays required unless the person turned it off in the panel.
 //!
 //! `POST /mcp` takes one JSON-RPC message and answers with one JSON
 //! response (`application/json`; notifications get 202). No server-sent
@@ -76,7 +79,10 @@ pub struct ClientInfo {
 pub struct Shared {
     pub token: String,
     pub require_token: bool,
-    /// MCP sessions by Mcp-Session-Id.
+    /// The interface the server listens on (default "127.0.0.1"; set by
+    /// `RUSTUDIO_MCP_BIND` to reach this window over a LAN / Tailscale).
+    pub bind: String,
+    /// Clients heard from lately, by Mcp-Session-Id.
     pub clients: HashMap<String, ClientInfo>,
     pub ctx: Option<egui::Context>,
     pub info: J,
@@ -107,16 +113,19 @@ impl Drop for Server {
 }
 
 impl Server {
-    /// Listens on 127.0.0.1:`port`, or the next free one of `tries` ports.
+    /// Listens on `bind`:`port` (default 127.0.0.1; `RUSTUDIO_MCP_BIND` may
+    /// name another interface, e.g. a Tailscale IP or 0.0.0.0), or the next
+    /// free one of `tries` ports.
     pub fn start(port: u16, tries: u16, shared: Arc<Mutex<Shared>>) -> Result<Server, String> {
+        let bind = shared.lock().map(|s| s.bind.clone()).unwrap_or_else(|_| "127.0.0.1".into());
         let mut last = String::new();
         for p in port..port.saturating_add(tries.max(1)) {
-            match TcpListener::bind(("127.0.0.1", p)) {
+            match TcpListener::bind((bind.as_str(), p)) {
                 Ok(listener) => return Ok(Self::serve(listener, p, shared)),
-                Err(e) => last = format!("127.0.0.1:{p}: {e}"),
+                Err(e) => last = format!("{bind}:{p}: {e}"),
             }
         }
-        Err(format!("no free port from {port} ({last})"))
+        Err(format!("no free port from {bind}:{port} ({last})"))
     }
 
     fn serve(listener: TcpListener, port: u16, shared: Arc<Mutex<Shared>>) -> Server {
@@ -134,7 +143,7 @@ impl Server {
                 let _ = std::thread::Builder::new().name("mcp-conn".into()).spawn(move || connection(stream, &tx, &shared, &stop));
             }
         });
-        log::info!("MCP server listening on 127.0.0.1:{port}");
+        log::info!("MCP server listening on {}:{port}", shared.lock().map(|s| s.bind.clone()).unwrap_or_else(|_| "127.0.0.1".into()));
         Server { port, jobs, shared, stop }
     }
 }
@@ -216,13 +225,26 @@ fn respond(out: &mut TcpStream, status: &str, headers: &[(&str, String)], body: 
     out.flush()
 }
 
-/// An Origin a page on this machine sends (or none: not a browser).
+/// An Origin a page on this machine sends (or none: not a browser). When
+/// the server was moved off localhost with `RUSTUDIO_MCP_BIND`, an Origin
+/// is not a browser defence any more (the token is), so any is allowed.
 pub fn origin_allowed(origin: Option<&str>) -> bool {
     let Some(o) = origin else { return true };
     let host = o.split("://").nth(1).unwrap_or(o);
     let host = host.split('/').next().unwrap_or(host);
     let host = if host.starts_with('[') { host.split(']').next().map(|h| &h[1..]).unwrap_or(host) } else { host.split(':').next().unwrap_or(host) };
     matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// `origin_allowed`, but the current server's bind decides whether a
+/// non-local Origin is a browser to refuse or just a client to let through.
+fn origin_ok(origin: Option<&str>, shared: &Arc<Mutex<Shared>>) -> bool {
+    let local = shared.lock().map(|s| s.bind == "127.0.0.1" || s.bind == "localhost" || s.bind == "::1").unwrap_or(true);
+    if local {
+        origin_allowed(origin)
+    } else {
+        true
+    }
 }
 
 /// Whether the request carries the token (constant-time compare).
@@ -258,7 +280,7 @@ fn connection(stream: TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, 
 fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>) -> std::io::Result<()> {
     let path = req.path.split('?').next().unwrap_or("");
     let origin = req.header("origin").map(String::from);
-    if !origin_allowed(origin.as_deref()) {
+    if !origin_ok(origin.as_deref(), shared) {
         return respond(out, "403 Forbidden", &[], b"Origin not allowed");
     }
     if req.method == "OPTIONS" {
@@ -475,6 +497,15 @@ mod tests {
         assert!(!token_ok(Some("Bearer abc124"), "abc123"));
         assert!(!token_ok(Some("Bearer abc"), "abc123"));
         assert!(!token_ok(None, "abc123"));
+    }
+
+    #[test]
+    fn a_non_local_bind_lets_any_origin_through() {
+        let local = Arc::new(Mutex::new(Shared { bind: "127.0.0.1".into(), ..Default::default() }));
+        assert!(!origin_ok(Some("https://evil.example"), &local));
+        let tailnet = Arc::new(Mutex::new(Shared { bind: "100.64.0.5".into(), ..Default::default() }));
+        assert!(origin_ok(Some("https://evil.example"), &tailnet));
+        assert!(origin_ok(Some("http://localhost:3000"), &tailnet));
     }
 
     #[test]

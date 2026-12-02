@@ -51,6 +51,18 @@ const OUTPUT_KEEP: usize = 20_000;
 /// How long a call waits for the person to allow it.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The listen address from a bind setting: empty / "127.0.0.1" / "localhost"
+/// keep it localhost-only; anything else (a LAN / Tailscale IP, 0.0.0.0, ::)
+/// is used as given.
+fn normalize_bind(bind: &str) -> String {
+    let b = bind.trim();
+    if b.is_empty() || b == "127.0.0.1" || b == "localhost" {
+        "127.0.0.1".into()
+    } else {
+        b.to_string()
+    }
+}
+
 /// One call in the activity log.
 pub struct Activity {
     pub id: u64,
@@ -157,6 +169,8 @@ pub struct Mcp {
     shared: Arc<Mutex<Shared>>,
     /// Why the server isn't listening (port taken, …).
     pub error: Option<String>,
+    /// The interface the server listens on (RUSTUDIO_MCP_BIND, else 127.0.0.1).
+    pub bind: String,
     pub activity: VecDeque<Activity>,
     pub(crate) pending: Vec<Pending>,
     /// Calls waiting for the person: (job, activity id, asked at).
@@ -187,6 +201,7 @@ impl Default for Mcp {
             server: None,
             shared: Arc::new(Mutex::new(Shared::default())),
             error: None,
+            bind: "127.0.0.1".into(),
             activity: VecDeque::new(),
             pending: Vec::new(),
             confirm: VecDeque::new(),
@@ -230,6 +245,16 @@ impl Mcp {
             }
         }
         self.settings_file = file;
+        // The listen interface: RUSTUDIO_MCP_BIND wins for this run, else the
+        // saved setting (the panel's field), else 127.0.0.1. A non-local bind
+        // (a LAN / Tailscale IP or 0.0.0.0) lets a client on another device
+        // reach this window; the token stays required unless it was turned
+        // off, and a non-local bind also stops the Origin check (the token is
+        // the guard then).
+        let env_bind = std::env::var("RUSTUDIO_MCP_BIND").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let saved_bind = self.settings.bind.trim().to_string();
+        let bind = env_bind.unwrap_or(saved_bind);
+        self.bind = normalize_bind(&bind);
         self.env_port = std::env::var("RUSTUDIO_MCP").ok().and_then(|v| match v.trim() {
             "" | "0" => None,
             "1" => Some(self.settings.port),
@@ -270,7 +295,7 @@ impl Mcp {
     }
 
     pub fn url(&self) -> Option<String> {
-        self.port().map(|p| format!("http://127.0.0.1:{p}/mcp"))
+        self.port().map(|p| format!("http://{}:{p}/mcp", self.bind))
     }
 
     pub fn clients(&self) -> Vec<server::ClientInfo> {
@@ -285,9 +310,10 @@ impl Mcp {
             let mut s = self.shared.lock().unwrap();
             s.token = self.settings.token.clone();
             s.require_token = self.settings.require_token;
+            s.bind = self.bind.clone();
             s.ctx = Some(ctx.clone());
         }
-        // A port change restarts it.
+        // A port or bind change restarts it.
         if self.server.as_ref().is_some_and(|s| !(port..port.saturating_add(settings::PORT_TRIES)).contains(&s.port)) {
             self.stop_server();
         }
@@ -537,7 +563,7 @@ impl crate::app::Editor {
         json!({
             "pid": std::process::id(),
             "port": port,
-            "url": format!("http://127.0.0.1:{port}/mcp"),
+            "url": format!("http://{}:{port}/mcp", self.mcp.bind),
             "title": doc.title,
             "file": doc.path.as_ref().map(|p| p.display().to_string()),
             "place_id": doc.cloud.as_ref().map(|o| o.place_id),
